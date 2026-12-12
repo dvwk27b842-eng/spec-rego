@@ -25,10 +25,11 @@ function* matchArgs(patterns, values, env, index) {
   for (const e of match(patterns[index], values[index], env)) yield* matchArgs(patterns, values, e, index + 1);
 }
 
-// The values one definition gives on the argument values `args`.
-function* valuesOf(rule, args, ctx) {
+// The values one definition gives on the argument values `args`: only those `accepts` takes, one a call's output
+// argument cannot take counting as not given, so the definition's `else` chain is tried next.
+function* valuesOf(rule, args, ctx, accepts = anyValue) {
   for (const env of matchArgs(rule.args ?? [], args, Env.of(ctx), 0)) {
-    yield* definitionValues(rule, env, args, anyValue);
+    yield* definitionValues(rule, env, args, accepts);
   }
 }
 
@@ -38,14 +39,14 @@ function* valuesOf(rule, args, ctx) {
 const depths = new WeakMap();
 
 /** callFunction(ruleSet, args, env): every value of the function `ruleSet` on the argument values `args`. */
-export function callFunction(ruleSet, args, env) {
+export function callFunction(ruleSet, args, env, accepts = anyValue) {
   const { ctx } = env;
   const depth = (depths.get(ctx) ?? 0) + 1;
   if (depth > 100) throw regoError(CODES.recursion, `function ${refPathText(ruleSet.path)} is recursive`);
   depths.set(ctx, depth);
   try {
     const what = `function ${refPathText(ruleSet.path)} produced conflicting values for the same inputs`;
-    const value = agreedValue(ruleSet, what, ctx, (rule) => valuesOf(rule, args, ctx));
+    const value = agreedValue(ruleSet, what, ctx, (rule) => valuesOf(rule, args, ctx, accepts));
     const answer = value === undefined ? defaultValue(ruleSet, ctx) : value;
     return answer === undefined ? [] : [answer];
   } finally {
@@ -69,7 +70,10 @@ function* callValues(call, ruleSet, env) {
   if (call.args.length !== arity && call.args.length !== arity + 1) return;
   const output = call.args.length === arity + 1 ? call.args[arity] : null;
   for (const [args, e] of argumentValues(call.args.slice(0, arity), env, 0, [])) {
-    for (const value of callFunction(ruleSet, args, e)) {
+    // A value the output argument cannot take is not the call's answer: the definition's `else` chain is tried
+    // next, so the refusal is the call's `accepts` rather than a filter applied after.
+    const accepts = output === null ? anyValue : (value) => !match(output, value, e).next().done;
+    for (const value of callFunction(ruleSet, args, e, accepts)) {
       if (output === null) yield [value, e];
       else for (const bound of match(output, value, e)) yield [true, bound];
     }
