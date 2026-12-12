@@ -7,6 +7,7 @@ import { Env } from './env.js';
 import { CODES, RegoError, regoError } from './errors.js';
 import { evalBody, evaluate } from './eval.js';
 import { landedRule } from './landed.js';
+import { lineOf } from './rule-values.js';
 import { textOf } from './text.js';
 import { equal } from './value.js';
 
@@ -35,21 +36,58 @@ function* firstBranch(rule, env) {
 /** The `accepts` of a caller that takes every value. */
 export const anyValue = () => true;
 
+/** Whether `err` is a builtin error the evaluation core sets aside. */
+function isBuiltinError(err) {
+  return err instanceof RegoError && (err.code === CODES.evalType || err.code === CODES.evalBuiltin);
+}
+
+// A builtin error on `ctx` is set aside, or thrown at once when the query is strict.
+function setAside(ctx, err) {
+  ctx.builtinErrors.push(err);
+  if (ctx.strict) throw err;
+}
+
 /**
- * The values the definition `rule` gives under `env` (the Env its body starts from): its head's, or, when it gives
- * none, its `else` chain's. `args` are a function's argument values; a value `accepts(value)` refuses, one a call's
- * output cannot take, counts as not given.
+ * The [value, branch] pairs of `rule`'s else chain: the else leaf's `entries` when it has landed (each value with
+ * the branch that gave it), else its `values` (each with the rule itself), else the first branch alone (with that
+ * branch). A value `accepts(value)` refuses, one a call's output cannot take, counts as not given.
+ */
+function* chainPairs(rule, env, args, accepts) {
+  const entries = landedRule('else', 'entries');
+  if (entries !== undefined) {
+    yield* entries(rule, env, args, accepts);
+    return;
+  }
+  const values = landedRule('else', 'values');
+  if (values !== undefined) {
+    for (const value of values(rule, env, args, accepts)) yield [value, rule];
+    return;
+  }
+  for (const value of firstBranch(rule, env)) yield [value, rule.else];
+}
+
+/**
+ * The [value, branch] pairs the definition `rule` gives under `env` (the Env its body starts from): its head's,
+ * or, when it gives none, its `else` chain's. `args` are a function's argument values; a value `accepts(value)`
+ * refuses, one a call's output cannot take, counts as not given.
  */
 export function* definitionValues(rule, env, args = null, accepts = anyValue) {
   let defined = false;
-  for (const value of headValues(rule, env)) {
-    if (!accepts(value)) continue;
-    defined = true;
-    yield value;
+  try {
+    for (const value of headValues(rule, env)) {
+      if (!accepts(value)) continue;
+      defined = true;
+      yield [value, rule];
+    }
+  } catch (err) {
+    // A builtin error in the head or body is not a value: it is set aside, and the chain is tried next.
+    if (!isBuiltinError(err)) throw err;
+    setAside(env.ctx, err);
   }
   if (defined || rule.else === null) return;
-  const chain = landedRule('else', 'values') ?? firstBranch;
-  for (const value of chain(rule, env, args, accepts)) if (accepts(value)) yield value;
+  for (const [value, branch] of chainPairs(rule, env, args, accepts)) {
+    if (accepts(value)) yield [value, branch];
+  }
 }
 
 /** The value of `ruleSet`'s default under `ctx`, or undefined. */
@@ -94,10 +132,10 @@ function conflicting(rules, ctx, valuesOf) {
   ctx.strict = false;
   try {
     for (const rule of rules) {
-      for (const value of valuesOf(rule)) {
+      for (const [value, branch] of valuesOf(rule)) {
         if (found.length > 0 && equal(value, found[0].value)) continue;
         if (found.length === LISTED) return { found, more: true };
-        found.push({ value, rule });
+        found.push({ value, rule: branch, line: lineOf(branch, ctx.program) });
         if (found.length > 1) break;
       }
     }
@@ -111,7 +149,7 @@ function conflicting(rules, ctx, valuesOf) {
 }
 
 function conflictError(what, { found, more }) {
-  const lines = found.map(({ value, rule }) => `\n  ${quoted(value)} at module-${rule.module}.rego:${rule.line}`);
+  const lines = found.map(({ value, rule, line }) => `\n  ${quoted(value)} at module-${rule.module}.rego:${line}`);
   return regoError(CODES.evalConflict, `${what}:${lines.join('')}${more ? '\n  ...' : ''}`);
 }
 
@@ -124,7 +162,7 @@ export function agreedValue(ruleSet, what, ctx, valuesOf) {
   const settled = settledByFirst(ruleSet.rules);
   let agreed;
   for (const rule of ruleSet.rules) {
-    for (const value of valuesOf(rule)) {
+    for (const [value] of valuesOf(rule)) {
       if (settled) return value;
       if (agreed === undefined) agreed = value;
       else if (!equal(value, agreed)) throw conflictError(what, conflicting(ruleSet.rules, ctx, valuesOf));

@@ -202,7 +202,7 @@ function frameText(text) {
 }
 
 // The line a rule starts at: the parser's `line`, or one found by the rule's text in its module's.
-function lineOf(rule, program) {
+export function lineOf(rule, program) {
   const known = rule.line ?? rule.loc?.line ?? rule.location?.line ?? rule.location?.row;
   if (Number.isInteger(known)) return known;
   const source = program?.modules?.[rule.module]?.text;
